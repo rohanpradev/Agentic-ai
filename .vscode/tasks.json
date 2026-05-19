@@ -1,0 +1,53 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Format: all files",
+      "type": "shell",
+      "command": "uv",
+      "args": [
+        "run",
+        "--extra",
+        "dev",
+        "ruff",
+        "format",
+        "."
+      ],
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "Fix lint: all files",
+      "type": "shell",
+      "command": "uv",
+      "args": [
+        "run",
+        "--extra",
+        "dev",
+        "ruff",
+        "check",
+        "--fix",
+        "."
+      ],
+      "problemMatcher": "$ruff"
+    },
+    {
+      "label": "Check format: all files",
+      "type": "shell",
+      "command": "uv",
+      "args": [
+        "run",
+        "--extra",
+        "dev",
+        "ruff",
+        "format",
+        "--check",
+        "."
+      ],
+      "problemMatcher": []
+    }
+  ]
+}

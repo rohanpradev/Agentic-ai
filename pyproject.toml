@@ -1,0 +1,99 @@
+[project]
+name = "agentic-ai-engineering"
+version = "0.1.0"
+description = "Fast uv-based Python workspace for agentic AI engineering notebooks and tools."
+readme = "README.md"
+requires-python = ">=3.10,<3.14"
+dependencies = [
+    "httpx>=0.28.1",
+    "openai>=2.37.0",
+    "pydantic>=2.11.9,<2.13",
+    "python-dotenv>=1.2.2",
+]
+
+[project.scripts]
+agentic-llm = "agentic.llm:main"
+
+[project.optional-dependencies]
+dev = [
+    "mypy>=1.19.1",
+    "pytest>=8.0",
+    "ruff>=0.13.0",
+]
+notebook = [
+    "ipykernel>=6.29.0",
+    "jupyterlab>=4.4.0",
+    "langchain>=1.0.0",
+    "langchain-openai>=1.0.0",
+    "langgraph>=1.0.0",
+    "openai-agents>=0.6.0",
+    "tenacity>=9.1.0",
+    "tiktoken>=0.12.0",
+]
+crewai = [
+    "crewai>=1.0.0",
+]
+dspy = [
+    "dspy-ai>=3.0.0",
+]
+
+[tool.uv]
+conflicts = [
+    [
+        { extra = "crewai" },
+        { extra = "dspy" },
+    ],
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.format]
+docstring-code-format = true
+
+[tool.ruff.lint]
+select = [
+    "A",
+    "ANN",
+    "B",
+    "C4",
+    "D",
+    "E",
+    "F",
+    "I",
+    "N",
+    "PT",
+    "RET",
+    "RUF",
+    "SIM",
+    "UP",
+    "W",
+]
+ignore = [
+    "D100",
+    "D104",
+]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.pytest.ini_options]
+addopts = "-ra --strict-markers --strict-config"
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.mypy]
+python_version = "3.13"
+strict = true
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = true
+mypy_path = "src"
