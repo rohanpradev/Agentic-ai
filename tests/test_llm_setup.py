@@ -1,8 +1,21 @@
 from __future__ import annotations
 
+import asyncio
+import importlib
+from collections.abc import Callable
+from types import ModuleType
+
 import pytest
 
-from agentic.llm import LLMClient, LLMConfig, OfflineChatModel, create_llm, timed_llm_call
+import agentic.llm as llm_module
+from agentic.llm import (
+    LLMClient,
+    LLMConfig,
+    OfflineChatModel,
+    create_dspy_lm,
+    create_llm,
+    timed_llm_call,
+)
 
 
 def test_llm_client_uses_offline_fallback_without_openai_key(
@@ -49,3 +62,23 @@ def test_create_llm_returns_offline_model_without_openai_key(
     model = create_llm()
 
     assert isinstance(model, OfflineChatModel)
+
+
+def test_create_dspy_lm_falls_back_when_optional_dependency_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DSPy-specific notebooks remain importable without the DSPy extra."""
+    monkeypatch.setattr(llm_module, "import_module", _missing_optional_module("dspy"))
+
+    model = asyncio.run(create_dspy_lm())
+
+    assert isinstance(model, OfflineChatModel)
+
+
+def _missing_optional_module(module_name: str) -> Callable[..., ModuleType]:
+    def import_or_raise(name: str, package: str | None = None) -> ModuleType:
+        if name == module_name:
+            raise ImportError(name)
+        return importlib.import_module(name, package)
+
+    return import_or_raise

@@ -20,7 +20,7 @@
       "problemMatcher": []
     },
     {
-      "label": "Fix lint: all files",
+      "label": "Fix lint: source files",
       "type": "shell",
       "command": "uv",
       "args": [
@@ -30,9 +30,25 @@
         "ruff",
         "check",
         "--fix",
-        "."
+        "src",
+        "tests",
+        "examples",
+        "scripts"
       ],
       "problemMatcher": "$ruff"
+    },
+    {
+      "label": "Check: repository gate",
+      "type": "shell",
+      "command": "powershell",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        ".\\scripts\\check.ps1"
+      ],
+      "problemMatcher": []
     },
     {
       "label": "Check format: all files",

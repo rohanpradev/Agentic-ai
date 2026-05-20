@@ -15,6 +15,7 @@ embeddings, and agentic AI notebooks.
 |   `-- foundations/          # Beginner Python examples
 |-- notebooks/                # Learning notebooks by module
 |-- examples/                 # Small runnable examples
+|-- scripts/                  # Local validation scripts
 |-- tests/                    # Fast unit tests and notebook static checks
 |-- .env.example              # Tracked placeholder configuration
 `-- .env                      # Local ignored secrets file
@@ -76,25 +77,22 @@ Open notebooks from:
 - `notebooks/m3_advanced/`
 - `notebooks/agentic_ai/`
 
-Framework-specific notebooks:
+### Framework-Specific Notebook
 
-- `notebooks/m3_advanced/02_crewai_orchestration.ipynb`
+DSPy is kept as the advanced framework-specific dependency. CrewAI was removed
+from the installable project because CrewAI 1.x and DSPy 3.x have incompatible
+upstream `json-repair` requirements, and the repository already covers
+orchestration with LangGraph and the OpenAI Agents SDK.
 
-  ```powershell
-  uv sync --extra dev --extra notebook --extra crewai
-  uv run --extra notebook --extra crewai jupyter lab
-  ```
+Install and open the DSPy notebook:
 
-- `notebooks/m3_advanced/03_dspy_programming.ipynb`
-
-  ```powershell
-  uv sync --extra dev --extra notebook --extra dspy
-  uv run --extra notebook --extra dspy jupyter lab
-  ```
-
-Use only one of `crewai` or `dspy` in the same environment. Their current
-upstream dependencies require incompatible `json-repair` versions, so the
-project declares those extras as conflicting.
+```powershell
+$env:UV_PROJECT_ENVIRONMENT = ".venv-dspy"
+uv sync --extra dev --extra notebook --extra dspy
+uv run --extra notebook --extra dspy python -m ipykernel install --user --name agentic-ai-dspy --display-name "Agentic AI Engineering (DSPy)"
+uv run --extra notebook --extra dspy jupyter lab
+Remove-Item Env:\UV_PROJECT_ENVIRONMENT
+```
 
 ## Notebook Status
 
@@ -105,9 +103,8 @@ references resolve against `src/agentic`.
 Notebook dependency groups:
 
 - Base notebook extra: all `m1_foundations`, all `m2_multi_agent`, `m3_advanced`
-  except the two framework-specific notebooks, and all `agentic_ai` notebooks.
-- CrewAI extra: `m3_advanced/02_crewai_orchestration.ipynb`.
-- DSPy extra: `m3_advanced/03_dspy_programming.ipynb`.
+  except the DSPy framework-specific notebook, and all `agentic_ai` notebooks.
+- DSPy extra: `m3_advanced/02_dspy_programming.ipynb`.
 
 ## Smoke Tests
 
@@ -126,16 +123,28 @@ uv run python examples/python_foundations.py
 
 ## Quality Checks
 
+Run the full local gate in a disposable `.venv-check` environment:
+
 ```powershell
-uv run --extra dev pytest
-uv run --extra dev ruff check src tests examples
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\check.ps1
+```
+
+Or run checks individually:
+
+```powershell
+uv run --extra dev ruff format --check .
+uv run --extra dev ruff check src tests examples scripts
 uv run --extra dev mypy src tests
+uv run --extra dev python -m codespell_lib .
+uv run --extra dev pytest
 ```
 
 Notebook environment resolution checks:
 
 ```powershell
 uv sync --extra dev --extra notebook --dry-run
-uv sync --extra dev --extra notebook --extra crewai --dry-run
 uv sync --extra dev --extra notebook --extra dspy --dry-run
 ```
+
+GitHub Actions runs the same quality gate on pushes and pull requests. Dependabot
+is configured for both `uv.lock` and GitHub Actions updates.

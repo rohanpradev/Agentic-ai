@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import os
 import sys
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
+from importlib import import_module
 from time import perf_counter
-from typing import Any, get_args, get_origin
+from types import SimpleNamespace
+from typing import Any, cast, get_args, get_origin
 
 from dotenv import load_dotenv
 from openai import OpenAI
@@ -295,41 +297,39 @@ def create_llm() -> object:
         return OfflineChatModel(config.active_model)
 
     try:
-        from langchain_openai import ChatOpenAI  # type: ignore[import-not-found]
+        module = import_module("langchain_openai")
     except ImportError:
         return OfflineChatModel(config.active_model)
 
-    kwargs: dict[str, object] = {
+    chat_openai = cast(Callable[..., object], vars(module)["ChatOpenAI"])
+    kwargs: dict[str, Any] = {
         "model": config.active_model,
         "timeout": config.openai_timeout_seconds,
         "max_retries": config.openai_max_retries,
     }
     if config.openai_temperature is not None:
         kwargs["temperature"] = config.openai_temperature
-    return ChatOpenAI(**kwargs)
-
-
-async def create_crewai_llm() -> object:
-    """Return a CrewAI LLM when CrewAI is installed, otherwise an offline model."""
-    config = AgenticConfig.from_env()
-    try:
-        from crewai import LLM  # type: ignore[import-not-found]
-    except ImportError:
-        return OfflineChatModel(config.active_model)
-    return LLM(model=config.active_model)
+    return chat_openai(**kwargs)
 
 
 async def create_dspy_lm() -> object:
-    """Return a DSPy language model when DSPy is installed, otherwise offline fallback."""
+    """Configure and return a DSPy language model or deterministic offline fallback."""
     config = AgenticConfig.from_env()
     try:
-        import dspy  # type: ignore[import-not-found]
+        module = import_module("dspy")
     except ImportError:
         return OfflineChatModel(config.active_model)
 
     if config.has_openai_key:
-        return dspy.LM(f"openai/{config.active_model}", api_key=config.openai_api_key)
-    return OfflineChatModel(config.active_model)
+        dspy_lm = cast(Callable[..., object], vars(module)["LM"])
+        lm = dspy_lm(f"openai/{config.active_model}", api_key=config.openai_api_key)
+    else:
+        base_lm = cast(type, vars(module)["BaseLM"])
+        lm = _build_offline_dspy_lm(base_lm, config.active_model)
+
+    configure = cast(Callable[..., None], vars(module)["configure"])
+    configure(lm=lm)
+    return lm
 
 
 def timed_llm_call(client: LLMClient, prompt: str, *, use_tools: bool = False) -> LLMPerformance:
@@ -417,6 +417,112 @@ def _offline_content(messages: object, model: str) -> str:
     if len(text) > 160:
         text = f"{text[:160]}..."
     return f"[offline-llm:{model}] {text}"
+
+
+def _build_offline_dspy_lm(base_lm: type, model: str) -> object:
+    class OfflineDSPyLM(base_lm):  # type: ignore[misc]
+        """Minimal DSPy BaseLM implementation for credential-free notebooks."""
+
+        def forward(
+            self,
+            prompt: str | None = None,
+            messages: list[dict[str, Any]] | None = None,
+            **_: object,
+        ) -> object:
+            content = _offline_dspy_content(prompt=prompt, messages=messages)
+            choice = SimpleNamespace(message=SimpleNamespace(content=content))
+            return SimpleNamespace(model=self.model, choices=[choice], usage={})
+
+    return OfflineDSPyLM(f"offline/{model}", cache=False)
+
+
+def _offline_dspy_content(
+    prompt: str | None,
+    messages: list[dict[str, Any]] | None,
+) -> str:
+    request_text = "\n".join(str(message.get("content", "")) for message in messages or [])
+    if prompt:
+        request_text = f"{request_text}\n{prompt}"
+
+    fields = _dspy_output_fields(request_text)
+    if not fields:
+        fields = [("answer", "str")]
+
+    sections: list[str] = []
+    for name, annotation in fields:
+        sections.append(f"[[ ## {name} ## ]]")
+        sections.append(_dspy_sample_value(name, annotation, request_text))
+        sections.append("")
+    sections.append("[[ ## completed ## ]]")
+    return "\n".join(sections)
+
+
+def _dspy_output_fields(request_text: str) -> list[tuple[str, str]]:
+    marker = "Your output fields are:"
+    start = request_text.find(marker)
+    if start == -1:
+        return []
+
+    end = request_text.find("All interactions will be structured", start)
+    block = request_text[start : end if end != -1 else len(request_text)]
+    fields: list[tuple[str, str]] = []
+    for line in block.splitlines():
+        stripped = line.strip()
+        if ". `" not in stripped:
+            continue
+        name_start = stripped.find("`") + 1
+        name_end = stripped.find("`", name_start)
+        if name_start <= 0 or name_end <= name_start:
+            continue
+        name = stripped[name_start:name_end]
+        annotation = "str"
+        if "(" in stripped and "):" in stripped:
+            annotation = stripped.split("(", 1)[1].split("):", 1)[0].strip()
+        fields.append((name, annotation))
+    return fields
+
+
+def _dspy_sample_value(name: str, annotation: str, request_text: str) -> str:
+    lowered = name.lower()
+    lowered_request = request_text.lower()
+
+    if "bool" in annotation:
+        return "True"
+    if "float" in annotation or lowered in {"confidence"}:
+        return "0.8"
+    if "list" in annotation or lowered.endswith("queries"):
+        return '["offline perspective", "implementation tradeoffs", "evaluation criteria"]'
+    if lowered == "intent":
+        return _offline_intent(lowered_request)
+    if lowered == "severity":
+        return "high"
+    if lowered == "bugs":
+        return "SQL query construction is unsafe and should be parameterized."
+    if lowered == "security_issues":
+        return "Possible SQL injection from interpolated user input."
+    if lowered == "suggestions":
+        return "Use parameterized queries, secret handling, and tests around authentication."
+    if lowered == "reasoning":
+        return "Offline DSPy fallback generated a deterministic reasoning trace."
+    if lowered == "answer":
+        if "float" in annotation:
+            return "42.0"
+        return "Offline DSPy fallback answer for the requested learning example."
+    if lowered == "is_accurate" or lowered == "verified":
+        return "True"
+    if lowered == "issues":
+        return "No offline issues detected."
+    return f"Offline {name.replace('_', ' ')}."
+
+
+def _offline_intent(request_text: str) -> str:
+    if any(term in request_text for term in ["cancel", "subscription", "price", "billing"]):
+        return "billing"
+    if any(term in request_text for term in ["crash", "wrong", "doesn't work", "bug", "export"]):
+        return "bug_report"
+    if any(term in request_text for term in ["feature", "add", "integration", "dark mode"]):
+        return "feature_request"
+    return "account_support"
 
 
 def _env_optional_string(name: str) -> str | None:
