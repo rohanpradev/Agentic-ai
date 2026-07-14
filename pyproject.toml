@@ -18,7 +18,7 @@ agentic-llm = "agentic.llm:main"
 [project.optional-dependencies]
 dev = [
     "codespell>=2.4.1",
-    "mypy>=1.19.1",
+    "mypy>=2.1.0",
     "nbformat>=5.10.4",
     "pytest>=8.0",
     "ruff>=0.13.0",
