@@ -14,6 +14,7 @@ from agentic.llm import (
     OfflineChatModel,
     create_dspy_lm,
     create_llm,
+    hash_safety_identifier,
     timed_llm_call,
 )
 
@@ -37,9 +38,113 @@ def test_llm_client_lists_tools_in_offline_tool_mode(monkeypatch: pytest.MonkeyP
     monkeypatch.setenv("OPENAI_API_KEY", "")
     client = LLMClient(config=LLMConfig(model="test-model"))
 
-    output = client.call_with_tools("weather in Bengaluru")
+    output = client.call_with_tools(
+        "weather in Bengaluru",
+        hosted_tools=[{"type": "web_search"}],
+    )
 
-    assert "tools=get_current_utc_time, get_weather" in output
+    assert "tools=get_current_utc_time, get_weather, web_search" in output
+
+
+def test_llm_config_reads_new_responses_runtime_options(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Responses runtime options are environment-configurable."""
+    monkeypatch.setenv("OPENAI_TEXT_VERBOSITY", "low")
+    monkeypatch.setenv("OPENAI_MAX_TOOL_CALLS", "7")
+    monkeypatch.setenv("OPENAI_PARALLEL_TOOL_CALLS", "true")
+    monkeypatch.setenv("OPENAI_REASONING_MODE", "pro")
+    monkeypatch.setenv("OPENAI_REASONING_CONTEXT", "all_turns")
+    monkeypatch.setenv("OPENAI_PROMPT_CACHE_KEY", "agentic-v1")
+    monkeypatch.setenv("OPENAI_PROMPT_CACHE_MODE", "explicit")
+    monkeypatch.setenv("OPENAI_PROMPT_CACHE_TTL", "30m")
+    monkeypatch.setenv("OPENAI_SAFETY_IDENTIFIER", "hashed-user")
+    monkeypatch.setenv("OPENAI_STORE", "false")
+    monkeypatch.setenv("OPENAI_INCLUDE_ENCRYPTED_REASONING", "true")
+
+    config = LLMConfig.from_env()
+
+    assert config.text_verbosity == "low"
+    assert config.max_tool_calls == 7
+    assert config.parallel_tool_calls is True
+    assert config.reasoning_mode == "pro"
+    assert config.reasoning_context == "all_turns"
+    assert config.prompt_cache_key == "agentic-v1"
+    assert config.prompt_cache_mode == "explicit"
+    assert config.prompt_cache_ttl == "30m"
+    assert config.safety_identifier == "hashed-user"
+    assert config.store is False
+    assert config.include_encrypted_reasoning is True
+
+
+def test_llm_builds_gpt_56_request_with_explicit_cache_breakpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Current Responses controls are composed into one well-formed request."""
+    monkeypatch.setenv("OPENAI_API_KEY", "")
+    config = LLMConfig(
+        model="gpt-5.6",
+        reasoning_effort="max",
+        reasoning_mode="pro",
+        reasoning_context="all_turns",
+        prompt_cache_mode="explicit",
+        prompt_cache_ttl="30m",
+        safety_identifier="safe-user",
+        previous_response_id="resp_previous",
+        max_tool_calls=4,
+        parallel_tool_calls=True,
+        store=False,
+    )
+    client = LLMClient(config=config)
+
+    request = client._build_response_request(
+        input_items="Do the work.",
+        instructions="Stable agent policy.",
+        tools=[{"type": "web_search"}],
+        background=True,
+    )
+
+    assert request["reasoning"] == {
+        "effort": "max",
+        "mode": "pro",
+        "context": "all_turns",
+    }
+    assert request["prompt_cache_options"] == {"mode": "explicit", "ttl": "30m"}
+    assert request["input"][0]["role"] == "developer"
+    cache_breakpoint = request["input"][0]["content"][0]["prompt_cache_breakpoint"]
+    assert cache_breakpoint == {"mode": "explicit"}
+    assert request["safety_identifier"] == "safe-user"
+    assert request["previous_response_id"] == "resp_previous"
+    assert request["max_tool_calls"] == 4
+    assert request["parallel_tool_calls"] is True
+    assert request["background"] is True
+    assert request["store"] is True
+
+
+def test_background_response_is_deterministic_offline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit offline mode prevents paid calls even when credentials exist."""
+    monkeypatch.setenv("OPENAI_API_KEY", "configured-but-unused")
+    client = LLMClient(config=LLMConfig(model="test-model"), offline=True)
+
+    first = client.start_background("Research agent protocols.")
+    second = client.start_background("Research agent protocols.")
+
+    assert first == second
+    assert first.status == "completed"
+    assert first.terminal is True
+    assert first.source == "offline-fallback"
+    assert first.output is not None
+
+
+def test_safety_identifier_is_stable_and_privacy_preserving() -> None:
+    """Raw application user IDs are never sent as safety identifiers."""
+    identifier = hash_safety_identifier("person@example.com")
+
+    assert identifier == hash_safety_identifier("person@example.com")
+    assert identifier != "person@example.com"
+    assert len(identifier) == 64
 
 
 def test_timed_llm_call_reports_fallback_source(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 from dotenv import load_dotenv
 
-DEFAULT_OPENAI_MODEL = "gpt-5-mini"
+DEFAULT_OPENAI_MODEL = "gpt-5.6"
 DEFAULT_OPENAI_EMBEDDING_MODEL = "text-embedding-3-small"
 
 
@@ -22,8 +22,19 @@ class AgenticConfig:
     openai_max_retries: int
     openai_max_output_tokens: int
     openai_max_tool_rounds: int
+    openai_max_tool_calls: int | None
+    openai_parallel_tool_calls: bool | None
     openai_temperature: float | None
     openai_reasoning_effort: str | None
+    openai_reasoning_mode: str | None
+    openai_reasoning_context: str | None
+    openai_text_verbosity: str | None
+    openai_prompt_cache_key: str | None
+    openai_prompt_cache_mode: str | None
+    openai_prompt_cache_ttl: str | None
+    openai_safety_identifier: str | None
+    openai_store: bool | None
+    openai_include_encrypted_reasoning: bool
     openai_org_id: str | None
     openai_project_id: str | None
     openweather_api_key: str | None
@@ -46,8 +57,22 @@ class AgenticConfig:
             openai_max_retries=_env_int("OPENAI_MAX_RETRIES", 2),
             openai_max_output_tokens=_env_int("OPENAI_MAX_OUTPUT_TOKENS", 512),
             openai_max_tool_rounds=_env_int("OPENAI_MAX_TOOL_ROUNDS", 3),
+            openai_max_tool_calls=_env_optional_int("OPENAI_MAX_TOOL_CALLS"),
+            openai_parallel_tool_calls=_env_optional_bool("OPENAI_PARALLEL_TOOL_CALLS"),
             openai_temperature=_env_optional_float("OPENAI_TEMPERATURE"),
             openai_reasoning_effort=_env_optional_string("OPENAI_REASONING_EFFORT"),
+            openai_reasoning_mode=_env_optional_string("OPENAI_REASONING_MODE"),
+            openai_reasoning_context=_env_optional_string("OPENAI_REASONING_CONTEXT"),
+            openai_text_verbosity=_env_optional_string("OPENAI_TEXT_VERBOSITY"),
+            openai_prompt_cache_key=_env_optional_string("OPENAI_PROMPT_CACHE_KEY"),
+            openai_prompt_cache_mode=_env_optional_string("OPENAI_PROMPT_CACHE_MODE"),
+            openai_prompt_cache_ttl=_env_optional_string("OPENAI_PROMPT_CACHE_TTL"),
+            openai_safety_identifier=_env_optional_string("OPENAI_SAFETY_IDENTIFIER"),
+            openai_store=_env_optional_bool("OPENAI_STORE"),
+            openai_include_encrypted_reasoning=_env_bool(
+                "OPENAI_INCLUDE_ENCRYPTED_REASONING",
+                False,
+            ),
             openai_org_id=_env_optional_string("OPENAI_ORG_ID"),
             openai_project_id=_env_optional_string("OPENAI_PROJECT_ID"),
             openweather_api_key=_env_optional_string("OPENWEATHER_API_KEY"),
@@ -96,6 +121,16 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_optional_int(name: str) -> int | None:
+    value = _env_optional_string(name)
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        return None
+
+
 def _env_float(name: str, default: float) -> float:
     value = _env_optional_string(name)
     if value is None:
@@ -114,6 +149,20 @@ def _env_optional_float(name: str) -> float | None:
         return float(value)
     except ValueError:
         return None
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    value = _env_optional_string(name)
+    if value is None:
+        return default
+    return value.lower() in {"1", "true", "yes", "on"}
+
+
+def _env_optional_bool(name: str) -> bool | None:
+    value = _env_optional_string(name)
+    if value is None:
+        return None
+    return value.lower() in {"1", "true", "yes", "on"}
 
 
 CONFIG = refresh_config()

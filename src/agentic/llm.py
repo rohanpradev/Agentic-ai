@@ -5,12 +5,13 @@ from __future__ import annotations
 import os
 import sys
 from collections.abc import AsyncIterator, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
+from hashlib import sha256
 from importlib import import_module
 from time import perf_counter
 from types import SimpleNamespace
-from typing import Any, cast, get_args, get_origin
+from typing import Any, Literal, cast, get_args, get_origin
 
 from dotenv import load_dotenv
 from openai import OpenAI
@@ -29,24 +30,28 @@ class LLMConfig:
     timeout_seconds: float = 30.0
     max_retries: int = 2
     max_tool_rounds: int = 3
+    max_tool_calls: int | None = None
+    parallel_tool_calls: bool | None = None
     temperature: float | None = None
     reasoning_effort: str | None = None
+    reasoning_mode: str | None = None
+    reasoning_context: str | None = None
+    text_verbosity: str | None = None
+    prompt_cache_key: str | None = None
+    prompt_cache_mode: str | None = None
+    prompt_cache_ttl: str | None = None
+    safety_identifier: str | None = None
+    previous_response_id: str | None = None
+    store: bool | None = None
+    include_encrypted_reasoning: bool = False
     raise_on_error: bool = False
 
     @classmethod
     def from_env(cls) -> LLMConfig:
         """Build config from environment variables and a local .env file."""
-        load_dotenv()
-        return cls(
-            model=os.getenv("OPENAI_MODEL", DEFAULT_OPENAI_MODEL),
-            max_output_tokens=_env_int("OPENAI_MAX_OUTPUT_TOKENS", 512),
-            timeout_seconds=_env_float("OPENAI_TIMEOUT_SECONDS", 30.0),
-            max_retries=_env_int("OPENAI_MAX_RETRIES", 2),
-            max_tool_rounds=_env_int("OPENAI_MAX_TOOL_ROUNDS", 3),
-            temperature=_env_optional_float("OPENAI_TEMPERATURE"),
-            reasoning_effort=_env_optional_string("OPENAI_REASONING_EFFORT"),
-            raise_on_error=_env_bool("OPENAI_RAISE_ON_ERROR", False),
-        )
+        shared = AgenticConfig.from_env()
+        base = cls.from_agentic_config(shared)
+        return replace(base, raise_on_error=_env_bool("OPENAI_RAISE_ON_ERROR", False))
 
     @classmethod
     def from_agentic_config(cls, config: AgenticConfig) -> LLMConfig:
@@ -57,13 +62,53 @@ class LLMConfig:
             timeout_seconds=config.openai_timeout_seconds,
             max_retries=config.openai_max_retries,
             max_tool_rounds=config.openai_max_tool_rounds,
+            max_tool_calls=config.openai_max_tool_calls,
+            parallel_tool_calls=config.openai_parallel_tool_calls,
             temperature=config.openai_temperature,
             reasoning_effort=config.openai_reasoning_effort,
+            reasoning_mode=config.openai_reasoning_mode,
+            reasoning_context=config.openai_reasoning_context,
+            text_verbosity=config.openai_text_verbosity,
+            prompt_cache_key=config.openai_prompt_cache_key,
+            prompt_cache_mode=config.openai_prompt_cache_mode,
+            prompt_cache_ttl=config.openai_prompt_cache_ttl,
+            safety_identifier=config.openai_safety_identifier,
+            store=config.openai_store,
+            include_encrypted_reasoning=config.openai_include_encrypted_reasoning,
         )
 
 
 class LLMSetupError(RuntimeError):
     """Raised when an LLM request cannot be completed in strict mode."""
+
+
+BackgroundStatus = Literal[
+    "queued",
+    "in_progress",
+    "completed",
+    "failed",
+    "cancelled",
+    "incomplete",
+]
+BackgroundSource = Literal["openai-background", "offline-fallback"]
+TERMINAL_BACKGROUND_STATUSES = frozenset({"completed", "failed", "cancelled", "incomplete"})
+
+
+@dataclass(frozen=True, slots=True)
+class BackgroundResponse:
+    """Provider-neutral snapshot of a long-running Responses API request."""
+
+    id: str
+    status: BackgroundStatus
+    model: str
+    output: str | None
+    error: str | None
+    source: BackgroundSource
+
+    @property
+    def terminal(self) -> bool:
+        """Return whether the response has reached a terminal state."""
+        return self.status in TERMINAL_BACKGROUND_STATUSES
 
 
 class LLMClient:
@@ -73,11 +118,13 @@ class LLMClient:
         self,
         config: LLMConfig | None = None,
         tool_registry: ToolRegistry | None = None,
+        *,
+        offline: bool = False,
     ) -> None:
         """Initialize the OpenAI client only when credentials are configured."""
         load_dotenv()
         self.config = config or LLMConfig.from_env()
-        self.api_key = os.getenv("OPENAI_API_KEY")
+        self.api_key = None if offline else _env_optional_string("OPENAI_API_KEY")
         self.tool_registry = tool_registry or default_tool_registry()
         self._client = self._build_client()
 
@@ -92,17 +139,39 @@ class LLMClient:
         """Normalize repeated prompts before sending them to the model."""
         return prompt.strip()
 
-    def call(self, prompt: str, *, instructions: str | None = None) -> str:
+    def call(
+        self,
+        prompt: str,
+        *,
+        instructions: str | None = None,
+        hosted_tools: Sequence[ToolPayload] | None = None,
+    ) -> str:
         """Return a text response without exposing local tools."""
+        return self.call_with_hosted_tools(
+            prompt,
+            instructions=instructions,
+            hosted_tools=hosted_tools,
+        )
+
+    def call_with_hosted_tools(
+        self,
+        prompt: str,
+        *,
+        instructions: str | None = None,
+        hosted_tools: Sequence[ToolPayload] | None = None,
+    ) -> str:
+        """Return a text response with optional OpenAI-hosted tools."""
         normalized_prompt = self.normalize_prompt(prompt)
+        tools = list(hosted_tools or [])
         if self._client is None:
-            return self._offline_fallback(normalized_prompt, tool_names=[])
+            tool_names = [str(tool.get("type", "")) for tool in tools]
+            return self._offline_fallback(normalized_prompt, tool_names=tool_names)
 
         try:
             response = self._create_response(
                 input_items=normalized_prompt,
                 instructions=instructions,
-                tools=[],
+                tools=tools,
             )
             return self._response_text(response)
         except Exception as exc:  # pragma: no cover
@@ -114,18 +183,81 @@ class LLMClient:
         *,
         instructions: str | None = None,
         tool_registry: ToolRegistry | None = None,
+        hosted_tools: Sequence[ToolPayload] | None = None,
     ) -> str:
         """Return a text response after completing any model-requested tool calls."""
         normalized_prompt = self.normalize_prompt(prompt)
         registry = tool_registry or self.tool_registry
+        hosted_tool_payloads = list(hosted_tools or [])
         if self._client is None:
             tool_names = [str(tool.get("name", "")) for tool in registry.openai_tools()]
+            tool_names.extend(str(tool.get("type", "")) for tool in hosted_tool_payloads)
             return self._offline_fallback(normalized_prompt, tool_names=tool_names)
 
         try:
-            return self._run_tool_loop(normalized_prompt, instructions, registry)
+            return self._run_tool_loop(
+                normalized_prompt,
+                instructions,
+                registry,
+                hosted_tool_payloads,
+            )
         except Exception as exc:  # pragma: no cover
             return self._handle_error(exc)
+
+    def start_background(
+        self,
+        prompt: str,
+        *,
+        instructions: str | None = None,
+        hosted_tools: Sequence[ToolPayload] | None = None,
+    ) -> BackgroundResponse:
+        """Start a stored background response for long-running hosted work."""
+        normalized_prompt = self.normalize_prompt(prompt)
+        tools = list(hosted_tools or [])
+        if self._client is None:
+            fingerprint = repr(
+                (
+                    self.config.model,
+                    normalized_prompt,
+                    instructions,
+                    tuple(sorted(str(tool) for tool in tools)),
+                    self.config.previous_response_id,
+                )
+            )
+            digest = sha256(fingerprint.encode()).hexdigest()[:24]
+            return BackgroundResponse(
+                id=f"offline_{digest}",
+                status="completed",
+                model=self.config.model,
+                output=self._offline_fallback(
+                    normalized_prompt,
+                    [str(tool.get("type", "")) for tool in tools],
+                ),
+                error=None,
+                source="offline-fallback",
+            )
+
+        response = self._create_response(
+            input_items=normalized_prompt,
+            instructions=instructions,
+            tools=tools,
+            background=True,
+        )
+        return self._background_snapshot(response, source="openai-background")
+
+    def retrieve_background(self, response_id: str) -> BackgroundResponse:
+        """Retrieve the latest state of an OpenAI background response."""
+        if self._client is None:
+            raise LLMSetupError("OpenAI client is required to retrieve a background response")
+        response = self._client.responses.retrieve(response_id)
+        return self._background_snapshot(response, source="openai-background")
+
+    def cancel_background(self, response_id: str) -> BackgroundResponse:
+        """Idempotently request cancellation of an OpenAI background response."""
+        if self._client is None:
+            raise LLMSetupError("OpenAI client is required to cancel a background response")
+        response = self._client.responses.cancel(response_id)
+        return self._background_snapshot(response, source="openai-background")
 
     def _build_client(self) -> OpenAI | None:
         if not self.api_key:
@@ -143,9 +275,10 @@ class LLMClient:
         prompt: str,
         instructions: str | None,
         registry: ToolRegistry,
+        hosted_tools: list[ToolPayload],
     ) -> str:
         input_items: list[Any] = [{"role": "user", "content": prompt}]
-        tools = registry.openai_tools()
+        tools = [*registry.openai_tools(), *hosted_tools]
         response = self._create_response(
             input_items=input_items,
             instructions=instructions,
@@ -177,6 +310,7 @@ class LLMClient:
                 input_items=input_items,
                 instructions=instructions,
                 tools=tools,
+                include_previous_response=False,
             )
 
         return self._response_text(response)
@@ -186,25 +320,160 @@ class LLMClient:
         input_items: str | list[Any],
         instructions: str | None,
         tools: list[ToolPayload],
+        *,
+        background: bool = False,
+        include_previous_response: bool = True,
     ) -> object:
         if self._client is None:
             raise LLMSetupError("OpenAI client is not configured")
 
+        request = self._build_response_request(
+            input_items=input_items,
+            instructions=instructions,
+            tools=tools,
+            background=background,
+            include_previous_response=include_previous_response,
+        )
+        return self._client.responses.create(**request)
+
+    def _build_response_request(
+        self,
+        *,
+        input_items: str | list[Any],
+        instructions: str | None,
+        tools: list[ToolPayload],
+        background: bool = False,
+        include_previous_response: bool = True,
+    ) -> dict[str, Any]:
+        """Build one Responses API payload from validated runtime configuration."""
+        request_input = input_items
+        request_instructions = instructions
+        if self.config.prompt_cache_mode == "explicit":
+            if not instructions:
+                raise LLMSetupError(
+                    "explicit prompt caching requires stable instructions to mark as a breakpoint"
+                )
+            request_input = self._with_instruction_cache_breakpoint(input_items, instructions)
+            request_instructions = None
+
         request: dict[str, Any] = {
             "model": self.config.model,
-            "input": input_items,
+            "input": request_input,
             "max_output_tokens": self.config.max_output_tokens,
         }
-        if instructions:
-            request["instructions"] = instructions
+        if request_instructions:
+            request["instructions"] = request_instructions
         if tools:
             request["tools"] = tools
         if self.config.temperature is not None:
             request["temperature"] = self.config.temperature
-        if self.config.reasoning_effort:
-            request["reasoning"] = {"effort": self.config.reasoning_effort}
+        reasoning = self._reasoning_options()
+        if reasoning:
+            request["reasoning"] = reasoning
+        if self.config.text_verbosity:
+            request["text"] = {"verbosity": self.config.text_verbosity}
+        if self.config.prompt_cache_key:
+            request["prompt_cache_key"] = self.config.prompt_cache_key
+        prompt_cache_options = self._prompt_cache_options()
+        if prompt_cache_options:
+            request["prompt_cache_options"] = prompt_cache_options
+        if self.config.safety_identifier:
+            request["safety_identifier"] = self.config.safety_identifier
+        if self.config.max_tool_calls is not None:
+            request["max_tool_calls"] = self.config.max_tool_calls
+        if self.config.parallel_tool_calls is not None:
+            request["parallel_tool_calls"] = self.config.parallel_tool_calls
+        if include_previous_response and self.config.previous_response_id:
+            request["previous_response_id"] = self.config.previous_response_id
+        if self.config.store is not None:
+            request["store"] = self.config.store
+        if self.config.include_encrypted_reasoning:
+            request["include"] = ["reasoning.encrypted_content"]
+        if background:
+            request["background"] = True
+            request["store"] = True
 
-        return self._client.responses.create(**request)
+        return request
+
+    def _reasoning_options(self) -> dict[str, str]:
+        return {
+            key: value
+            for key, value in (
+                ("effort", self.config.reasoning_effort),
+                ("mode", self.config.reasoning_mode),
+                ("context", self.config.reasoning_context),
+            )
+            if value
+        }
+
+    def _prompt_cache_options(self) -> dict[str, str]:
+        return {
+            key: value
+            for key, value in (
+                ("mode", self.config.prompt_cache_mode),
+                ("ttl", self.config.prompt_cache_ttl),
+            )
+            if value
+        }
+
+    @staticmethod
+    def _with_instruction_cache_breakpoint(
+        input_items: str | list[Any],
+        instructions: str,
+    ) -> list[Any]:
+        user_items: list[Any]
+        if isinstance(input_items, str):
+            user_items = [{"role": "user", "content": input_items}]
+        else:
+            user_items = list(input_items)
+        developer_message = {
+            "role": "developer",
+            "content": [
+                {
+                    "type": "input_text",
+                    "text": instructions,
+                    "prompt_cache_breakpoint": {"mode": "explicit"},
+                }
+            ],
+        }
+        return [developer_message, *user_items]
+
+    @classmethod
+    def _background_snapshot(
+        cls,
+        response: object,
+        *,
+        source: BackgroundSource,
+    ) -> BackgroundResponse:
+        status = cls._background_status(getattr(response, "status", None))
+        output = cls._response_text(response) if status == "completed" else None
+        error_object = getattr(response, "error", None)
+        error = None
+        if error_object is not None:
+            error = str(getattr(error_object, "message", None) or error_object)
+        return BackgroundResponse(
+            id=str(getattr(response, "id", "")),
+            status=status,
+            model=str(getattr(response, "model", "")),
+            output=output,
+            error=error,
+            source=source,
+        )
+
+    @staticmethod
+    def _background_status(value: object) -> BackgroundStatus:
+        supported = {
+            "queued",
+            "in_progress",
+            "completed",
+            "failed",
+            "cancelled",
+            "incomplete",
+        }
+        normalized = str(value)
+        if normalized in supported:
+            return cast("BackgroundStatus", normalized)
+        return "failed"
 
     @staticmethod
     def _tool_calls(response: object) -> list[object]:
@@ -243,6 +512,14 @@ class LLMPerformance:
     duration_seconds: float
     output_length: int
     source: str
+
+
+def hash_safety_identifier(value: str) -> str:
+    """Return a stable, privacy-preserving identifier accepted by the Responses API."""
+    normalized = value.strip()
+    if not normalized:
+        raise ValueError("user identifier is required")
+    return sha256(normalized.encode()).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -530,36 +807,6 @@ def _env_optional_string(name: str) -> str | None:
     if value is None or not value.strip():
         return None
     return value.strip()
-
-
-def _env_int(name: str, default: int) -> int:
-    value = _env_optional_string(name)
-    if value is None:
-        return default
-    try:
-        return int(value)
-    except ValueError:
-        return default
-
-
-def _env_float(name: str, default: float) -> float:
-    value = _env_optional_string(name)
-    if value is None:
-        return default
-    try:
-        return float(value)
-    except ValueError:
-        return default
-
-
-def _env_optional_float(name: str) -> float | None:
-    value = _env_optional_string(name)
-    if value is None:
-        return None
-    try:
-        return float(value)
-    except ValueError:
-        return None
 
 
 def _env_bool(name: str, default: bool) -> bool:

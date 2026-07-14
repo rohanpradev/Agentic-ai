@@ -16,6 +16,8 @@ ToolArguments = dict[str, object]
 ToolPayload = dict[str, object]
 ToolHandler = Callable[..., ToolPayload]
 WeatherUnits = Literal["celsius", "fahrenheit"]
+ToolCaller = Literal["direct", "programmatic"]
+ToolTaskSupport = Literal["forbidden", "optional", "required"]
 
 OPENWEATHER_URL = "https://api.openweathermap.org/data/2.5/weather"
 
@@ -28,16 +30,53 @@ class ToolDefinition:
     description: str
     parameters: ToolPayload
     handler: ToolHandler
+    output_schema: ToolPayload | None = None
+    title: str | None = None
+    read_only: bool = False
+    destructive: bool = True
+    idempotent: bool = False
+    open_world: bool = True
+    requires_approval: bool = False
+    allowed_callers: tuple[ToolCaller, ...] = ("direct",)
+    defer_loading: bool = False
+    task_support: ToolTaskSupport = "forbidden"
 
     def to_openai_tool(self) -> ToolPayload:
         """Return the JSON schema shape expected by the Responses API."""
-        return {
+        payload: ToolPayload = {
             "type": "function",
             "name": self.name,
             "description": self.description,
             "parameters": self.parameters,
             "strict": True,
         }
+        if self.output_schema is not None:
+            payload["output_schema"] = self.output_schema
+        if self.allowed_callers:
+            payload["allowed_callers"] = list(self.allowed_callers)
+        if self.defer_loading:
+            payload["defer_loading"] = True
+        return payload
+
+    def to_mcp_tool(self) -> ToolPayload:
+        """Return MCP-style tool metadata for interoperable agent clients."""
+        payload: ToolPayload = {
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": self.parameters,
+            "annotations": {
+                "readOnlyHint": self.read_only,
+                "destructiveHint": self.destructive,
+                "idempotentHint": self.idempotent,
+                "openWorldHint": self.open_world,
+            },
+            "execution": {"taskSupport": self.task_support},
+        }
+        if self.title is not None:
+            payload["title"] = self.title
+        if self.output_schema is not None:
+            payload["outputSchema"] = self.output_schema
+        return payload
 
 
 class ToolRegistry:
@@ -55,13 +94,32 @@ class ToolRegistry:
 
     def openai_tools(self) -> list[ToolPayload]:
         """Return all registered tools in OpenAI Responses API format."""
-        return [tool.to_openai_tool() for tool in self._tools.values()]
+        return [self._tools[name].to_openai_tool() for name in sorted(self._tools)]
 
-    def run(self, name: str, arguments: Mapping[str, object] | str | None) -> str:
+    def mcp_tools(self) -> list[ToolPayload]:
+        """Return all registered tools in MCP-compatible metadata format."""
+        return [self._tools[name].to_mcp_tool() for name in sorted(self._tools)]
+
+    def run(
+        self,
+        name: str,
+        arguments: Mapping[str, object] | str | None,
+        *,
+        approved: bool = False,
+    ) -> str:
         """Run a tool and return a JSON string suitable for function_call_output."""
         tool = self._tools.get(name)
         if tool is None:
             return _json({"ok": False, "tool": name, "error": "Unknown tool"})
+        if tool.requires_approval and not approved:
+            return _json(
+                {
+                    "ok": False,
+                    "tool": name,
+                    "error": "Approval required",
+                    "approval_required": True,
+                }
+            )
 
         try:
             parsed_arguments = _parse_arguments(arguments)
@@ -163,6 +221,23 @@ def default_tool_registry() -> ToolRegistry:
                 "additionalProperties": False,
             },
             handler=get_current_utc_time,
+            output_schema={
+                "type": "object",
+                "properties": {
+                    "ok": {"type": "boolean"},
+                    "source": {"type": "string"},
+                    "timezone": {"type": "string"},
+                    "iso8601": {"type": "string"},
+                },
+                "required": ["ok", "source", "timezone", "iso8601"],
+                "additionalProperties": False,
+            },
+            title="Current UTC time",
+            read_only=True,
+            destructive=False,
+            idempotent=False,
+            open_world=False,
+            allowed_callers=("direct", "programmatic"),
         )
     )
     registry.register(
@@ -189,6 +264,24 @@ def default_tool_registry() -> ToolRegistry:
                 "additionalProperties": False,
             },
             handler=get_weather,
+            output_schema={
+                "type": "object",
+                "properties": {
+                    "ok": {"type": "boolean"},
+                    "source": {"type": "string"},
+                    "location": {"type": "string"},
+                    "units": {"type": "string"},
+                    "error": {"type": "string"},
+                },
+                "required": ["ok", "source"],
+                "additionalProperties": True,
+            },
+            title="Current weather",
+            read_only=True,
+            destructive=False,
+            idempotent=True,
+            open_world=True,
+            allowed_callers=("direct", "programmatic"),
         )
     )
     return registry

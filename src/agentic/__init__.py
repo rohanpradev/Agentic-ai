@@ -1,5 +1,20 @@
-"""Agentic AI engineering helpers for notebooks, tools, and examples."""
+"""Agentic AI engineering helpers for notebooks, agents, tools, and examples."""
 
+from agentic.agents import (
+    AgentEvalSnapshot,
+    AgentEvent,
+    AgentRunner,
+    AgentRunResult,
+    AgentSpec,
+    GuardrailResult,
+    InMemoryAgentMemory,
+    MemoryRecord,
+    build_agent_instructions,
+    non_empty_prompt_guardrail,
+    prompt_injection_guardrail,
+    run_agent,
+)
+from agentic.background import InMemoryBackgroundResponseStore
 from agentic.config import (
     CONFIG,
     DEFAULT_OPENAI_EMBEDDING_MODEL,
@@ -15,6 +30,7 @@ from agentic.embeddings import (
     embed_texts,
 )
 from agentic.llm import (
+    BackgroundResponse,
     LLMClient,
     LLMConfig,
     LLMPerformance,
@@ -22,6 +38,7 @@ from agentic.llm import (
     create_dspy_lm,
     create_llm,
     create_llm_auto,
+    hash_safety_identifier,
     timed_llm_call,
 )
 from agentic.tools import (
@@ -38,15 +55,26 @@ __all__ = [
     "CONFIG",
     "DEFAULT_OPENAI_EMBEDDING_MODEL",
     "DEFAULT_OPENAI_MODEL",
+    "AgentEvalSnapshot",
+    "AgentEvent",
+    "AgentRunResult",
+    "AgentRunner",
+    "AgentSpec",
     "AgenticConfig",
+    "BackgroundResponse",
     "EmbeddingClient",
     "EmbeddingConfig",
+    "GuardrailResult",
+    "InMemoryAgentMemory",
+    "InMemoryBackgroundResponseStore",
     "LLMClient",
     "LLMConfig",
     "LLMPerformance",
+    "MemoryRecord",
     "OfflineChatModel",
     "ToolDefinition",
     "ToolRegistry",
+    "build_agent_instructions",
     "create_dspy_lm",
     "create_embedding_client",
     "create_llm",
@@ -56,7 +84,11 @@ __all__ = [
     "embed_texts",
     "get_current_utc_time",
     "get_weather",
+    "hash_safety_identifier",
+    "non_empty_prompt_guardrail",
+    "prompt_injection_guardrail",
     "refresh_config",
+    "run_agent",
     "search_flights",
     "search_hotels",
     "timed_llm_call",
