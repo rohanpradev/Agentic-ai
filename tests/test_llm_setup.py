@@ -3,7 +3,8 @@ from __future__ import annotations
 import asyncio
 import importlib
 from collections.abc import Callable
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -17,6 +18,7 @@ from agentic.llm import (
     hash_safety_identifier,
     timed_llm_call,
 )
+from agentic.tools import ToolDefinition, ToolPayload, ToolRegistry
 
 
 def test_llm_client_uses_offline_fallback_without_openai_key(
@@ -119,6 +121,65 @@ def test_llm_builds_gpt_56_request_with_explicit_cache_breakpoint(
     assert request["parallel_tool_calls"] is True
     assert request["background"] is True
     assert request["store"] is True
+
+
+def test_tool_loop_preserves_call_id_and_fails_closed_for_program_callers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Provider caller linkage reaches the host policy instead of becoming direct."""
+    monkeypatch.setenv("OPENAI_API_KEY", "")
+    client = LLMClient(config=LLMConfig(model="test-model"), offline=True)
+    registry = ToolRegistry()
+    registry.register(
+        ToolDefinition(
+            name="direct_only",
+            description="A direct-call-only local tool.",
+            parameters={"type": "object", "properties": {}, "additionalProperties": False},
+            handler=lambda: {"ok": True},
+            read_only=True,
+            destructive=False,
+            allowed_callers=("direct",),
+        )
+    )
+    responses = iter(
+        (
+            SimpleNamespace(
+                output=[
+                    SimpleNamespace(
+                        type="function_call",
+                        name="direct_only",
+                        arguments="{}",
+                        call_id="call-program-1",
+                        caller={"type": "program"},
+                    )
+                ],
+                output_text="",
+            ),
+            SimpleNamespace(output=[], output_text="finished safely"),
+        )
+    )
+
+    def fake_create_response(
+        input_items: str | list[Any],
+        instructions: str | None,
+        tools: list[ToolPayload],
+        *,
+        background: bool = False,
+        include_previous_response: bool = True,
+    ) -> object:
+        _ = (input_items, instructions, tools, background, include_previous_response)
+        return next(responses)
+
+    monkeypatch.setattr(client, "_create_response", fake_create_response)
+
+    output = client._run_tool_loop("run it", None, registry, [])
+
+    assert output == "finished safely"
+    record = registry.call_records()[0]
+    assert record.call_id == "call-program-1"
+    assert record.caller == "programmatic"
+    assert record.outcome == "blocked"
+    assert record.policy.outcome == "deny"
 
 
 def test_background_response_is_deterministic_offline(

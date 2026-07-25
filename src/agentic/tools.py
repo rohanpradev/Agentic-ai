@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from time import perf_counter
 from typing import Literal
 
 import httpx
@@ -18,8 +19,82 @@ ToolHandler = Callable[..., ToolPayload]
 WeatherUnits = Literal["celsius", "fahrenheit"]
 ToolCaller = Literal["direct", "programmatic"]
 ToolTaskSupport = Literal["forbidden", "optional", "required"]
+ToolPolicyOutcome = Literal["allow", "deny", "require_approval"]
+ToolCallOutcome = Literal["executed", "replayed", "blocked"]
 
 OPENWEATHER_URL = "https://api.openweathermap.org/data/2.5/weather"
+
+
+@dataclass(frozen=True, slots=True)
+class ToolExecutionContext:
+    """Trusted application context used to authorize one tool call.
+
+    Keep this context outside model-generated arguments. A host or control plane
+    should populate it from authenticated identity, approval, and run state.
+    """
+
+    run_id: str
+    principal_id: str
+    caller: ToolCaller = "direct"
+    scopes: frozenset[str] = field(default_factory=frozenset)
+    approval_id: str | None = None
+    idempotency_key: str | None = None
+    max_tool_calls: int | None = None
+    call_id: str | None = None
+
+    def __post_init__(self) -> None:
+        """Reject ambiguous execution identities and invalid budgets."""
+        if not self.run_id.strip():
+            raise ValueError("run_id is required")
+        if not self.principal_id.strip():
+            raise ValueError("principal_id is required")
+        if self.max_tool_calls is not None and self.max_tool_calls <= 0:
+            raise ValueError("max_tool_calls must be positive when provided")
+
+
+@dataclass(frozen=True, slots=True)
+class ToolPolicyDecision:
+    """One explicit authorization decision made before tool execution."""
+
+    outcome: ToolPolicyOutcome
+    reason: str
+    missing_scopes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ToolCallRecord:
+    """Audit-safe record of a governed tool-call attempt."""
+
+    sequence: int
+    run_id: str
+    call_id: str | None
+    principal_id: str
+    tool_name: str
+    caller: ToolCaller
+    policy: ToolPolicyDecision
+    outcome: ToolCallOutcome
+    approved: bool
+    idempotency_key_present: bool
+    ok: bool
+    duration_seconds: float
+
+    def to_otel_attributes(self) -> dict[str, str | int | float | bool]:
+        """Return dependency-free OpenTelemetry GenAI-style span attributes."""
+        attributes: dict[str, str | int | float | bool] = {
+            "gen_ai.operation.name": "execute_tool",
+            "gen_ai.tool.name": self.tool_name,
+            "gen_ai.tool.type": "function",
+            "agentic.run.id": self.run_id,
+            "agentic.tool.caller": self.caller,
+            "agentic.tool.policy.outcome": self.policy.outcome,
+            "agentic.tool.call.outcome": self.outcome,
+            "agentic.tool.approved": self.approved,
+            "agentic.tool.ok": self.ok,
+            "agentic.tool.duration_seconds": self.duration_seconds,
+        }
+        if self.call_id is not None:
+            attributes["gen_ai.tool.call.id"] = self.call_id
+        return attributes
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +115,17 @@ class ToolDefinition:
     allowed_callers: tuple[ToolCaller, ...] = ("direct",)
     defer_loading: bool = False
     task_support: ToolTaskSupport = "forbidden"
+    required_scopes: tuple[str, ...] = ()
+    requires_idempotency_key: bool = False
+
+    def __post_init__(self) -> None:
+        """Validate policy metadata when a trusted host registers a tool."""
+        if not self.name.strip():
+            raise ValueError("tool name is required")
+        if not self.allowed_callers:
+            raise ValueError("allowed_callers must not be empty")
+        if self.requires_idempotency_key and not self.idempotent:
+            raise ValueError("requires_idempotency_key requires idempotent=True")
 
     def to_openai_tool(self) -> ToolPayload:
         """Return the JSON schema shape expected by the Responses API."""
@@ -80,17 +166,25 @@ class ToolDefinition:
 
 
 class ToolRegistry:
-    """A small registry that maps model tool calls to local Python functions."""
+    """Map model tool calls to local handlers with host-enforced policy."""
 
     def __init__(self) -> None:
         """Initialize an empty tool registry."""
         self._tools: dict[str, ToolDefinition] = {}
+        self._run_call_counts: dict[str, int] = {}
+        self._seen_idempotency_keys: set[tuple[str, str, str]] = set()
+        self._idempotent_results: dict[tuple[str, str, str], tuple[str, str]] = {}
+        self._call_records: list[ToolCallRecord] = []
 
     def register(self, definition: ToolDefinition) -> None:
         """Register a tool definition by name."""
         if definition.name in self._tools:
             raise ValueError(f"Tool already registered: {definition.name}")
         self._tools[definition.name] = definition
+
+    def definition(self, name: str) -> ToolDefinition | None:
+        """Return trusted local metadata for a registered tool."""
+        return self._tools.get(name)
 
     def openai_tools(self) -> list[ToolPayload]:
         """Return all registered tools in OpenAI Responses API format."""
@@ -106,30 +200,214 @@ class ToolRegistry:
         arguments: Mapping[str, object] | str | None,
         *,
         approved: bool = False,
+        execution_context: ToolExecutionContext | None = None,
     ) -> str:
-        """Run a tool and return a JSON string suitable for function_call_output."""
+        """Run a tool with compatibility support for the legacy approval flag.
+
+        New application code should pass ``execution_context`` so identity,
+        scopes, caller eligibility, budgets, approval, and idempotency are
+        enforced together. ``approved`` remains for existing local examples.
+        """
+        context = execution_context or _legacy_execution_context(approved)
+        if approved and context.approval_id is None:
+            context = replace(context, approval_id="legacy-approved")
+        return self.execute(name, arguments, context=context)
+
+    def execute(
+        self,
+        name: str,
+        arguments: Mapping[str, object] | str | None,
+        *,
+        context: ToolExecutionContext,
+    ) -> str:
+        """Authorize, execute, and audit one tool call."""
+        started = perf_counter()
+        call_number = self._run_call_counts.get(context.run_id, 0) + 1
+        self._run_call_counts[context.run_id] = call_number
         tool = self._tools.get(name)
         if tool is None:
-            return _json({"ok": False, "tool": name, "error": "Unknown tool"})
-        if tool.requires_approval and not approved:
-            return _json(
-                {
-                    "ok": False,
-                    "tool": name,
-                    "error": "Approval required",
-                    "approval_required": True,
-                }
+            policy = ToolPolicyDecision(outcome="deny", reason="Unknown tool")
+            output = _blocked_output(name, policy)
+            self._record_call(
+                context=context,
+                tool_name=name,
+                policy=policy,
+                outcome="blocked",
+                ok=False,
+                started=started,
             )
+            return output
+
+        policy = self._policy_decision(tool, context, call_number=call_number)
+        if policy.outcome != "allow":
+            output = _blocked_output(name, policy)
+            self._record_call(
+                context=context,
+                tool_name=name,
+                policy=policy,
+                outcome="blocked",
+                ok=False,
+                started=started,
+            )
+            return output
 
         try:
             parsed_arguments = _parse_arguments(arguments)
+        except (TypeError, ValueError) as exc:
+            output = _json({"ok": False, "tool": name, "error": str(exc)})
+            self._record_call(
+                context=context,
+                tool_name=name,
+                policy=policy,
+                outcome="executed",
+                ok=False,
+                started=started,
+            )
+            return output
+
+        key = _idempotency_identity(tool, context)
+        argument_fingerprint = _argument_fingerprint(parsed_arguments)
+        if key is not None and key in self._seen_idempotency_keys:
+            if tool.idempotent:
+                cached_fingerprint, cached = self._idempotent_results[key]
+                if argument_fingerprint != cached_fingerprint:
+                    policy = ToolPolicyDecision(
+                        outcome="deny",
+                        reason="Idempotency key was reused with different tool arguments.",
+                    )
+                    output = _blocked_output(name, policy)
+                    self._record_call(
+                        context=context,
+                        tool_name=name,
+                        policy=policy,
+                        outcome="blocked",
+                        ok=False,
+                        started=started,
+                    )
+                    return output
+                output = _mark_replayed(cached)
+                self._record_call(
+                    context=context,
+                    tool_name=name,
+                    policy=policy,
+                    outcome="replayed",
+                    ok=_tool_output_ok(output) is True,
+                    started=started,
+                )
+                return output
+
+            policy = ToolPolicyDecision(
+                outcome="deny",
+                reason="Idempotency key was already used for a non-idempotent tool.",
+            )
+            output = _blocked_output(name, policy)
+            self._record_call(
+                context=context,
+                tool_name=name,
+                policy=policy,
+                outcome="blocked",
+                ok=False,
+                started=started,
+            )
+            return output
+
+        try:
             result = tool.handler(**parsed_arguments)
         except (TypeError, ValueError) as exc:
-            return _json({"ok": False, "tool": name, "error": str(exc)})
+            output = _json({"ok": False, "tool": name, "error": str(exc)})
         except Exception as exc:  # pragma: no cover
-            return _json({"ok": False, "tool": name, "error": f"{type(exc).__name__}: {exc}"})
+            output = _json({"ok": False, "tool": name, "error": f"{type(exc).__name__}: {exc}"})
+        else:
+            output = _json({"ok": True, "tool": name, "result": result})
 
-        return _json({"ok": True, "tool": name, "result": result})
+        if key is not None:
+            self._seen_idempotency_keys.add(key)
+            if tool.idempotent:
+                self._idempotent_results[key] = (argument_fingerprint, output)
+        self._record_call(
+            context=context,
+            tool_name=name,
+            policy=policy,
+            outcome="executed",
+            ok=_tool_output_ok(output) is True,
+            started=started,
+        )
+        return output
+
+    def call_records(self, *, run_id: str | None = None) -> tuple[ToolCallRecord, ...]:
+        """Return immutable policy and execution records, optionally for one run."""
+        if run_id is None:
+            return tuple(self._call_records)
+        return tuple(record for record in self._call_records if record.run_id == run_id)
+
+    def clear_run(self, run_id: str) -> None:
+        """Release one run's budget counter after its trace has been exported."""
+        self._run_call_counts.pop(run_id, None)
+
+    @staticmethod
+    def _policy_decision(
+        tool: ToolDefinition,
+        context: ToolExecutionContext,
+        *,
+        call_number: int,
+    ) -> ToolPolicyDecision:
+        if context.max_tool_calls is not None and call_number > context.max_tool_calls:
+            return ToolPolicyDecision(
+                outcome="deny",
+                reason=f"Tool-call budget exhausted at {context.max_tool_calls} calls.",
+            )
+        if context.caller not in tool.allowed_callers:
+            return ToolPolicyDecision(
+                outcome="deny",
+                reason=f"Caller '{context.caller}' is not allowed for this tool.",
+            )
+        missing_scopes = tuple(
+            scope for scope in tool.required_scopes if scope not in context.scopes
+        )
+        if missing_scopes:
+            return ToolPolicyDecision(
+                outcome="deny",
+                reason="The principal lacks required tool scopes.",
+                missing_scopes=missing_scopes,
+            )
+        if tool.requires_approval and context.approval_id is None:
+            return ToolPolicyDecision(
+                outcome="require_approval",
+                reason="A trusted approval record is required before execution.",
+            )
+        if tool.requires_idempotency_key and context.idempotency_key is None:
+            return ToolPolicyDecision(
+                outcome="deny",
+                reason="An idempotency key is required for this side-effecting tool.",
+            )
+        return ToolPolicyDecision(outcome="allow", reason="Host policy allowed execution.")
+
+    def _record_call(
+        self,
+        *,
+        context: ToolExecutionContext,
+        tool_name: str,
+        policy: ToolPolicyDecision,
+        outcome: ToolCallOutcome,
+        ok: bool,
+        started: float,
+    ) -> None:
+        self._call_records.append(
+            ToolCallRecord(
+                sequence=len(self._call_records) + 1,
+                run_id=context.run_id,
+                call_id=context.call_id,
+                principal_id=context.principal_id,
+                tool_name=tool_name,
+                caller=context.caller,
+                policy=policy,
+                outcome=outcome,
+                approved=context.approval_id is not None,
+                idempotency_key_present=context.idempotency_key is not None,
+                ok=ok,
+                duration_seconds=perf_counter() - started,
+            )
+        )
 
 
 def get_current_utc_time() -> ToolPayload:
@@ -353,6 +631,63 @@ def _parse_arguments(arguments: Mapping[str, object] | str | None) -> ToolArgume
             raise ValueError("Tool arguments must decode to an object")
         return {str(key): value for key, value in decoded.items()}
     return {str(key): value for key, value in arguments.items()}
+
+
+def _legacy_execution_context(approved: bool) -> ToolExecutionContext:
+    return ToolExecutionContext(
+        run_id="legacy-local-run",
+        principal_id="legacy-local-caller",
+        approval_id="legacy-approved" if approved else None,
+    )
+
+
+def _blocked_output(name: str, policy: ToolPolicyDecision) -> str:
+    payload: dict[str, object] = {
+        "ok": False,
+        "tool": name,
+        "error": policy.reason,
+        "policy_outcome": policy.outcome,
+    }
+    if policy.outcome == "require_approval":
+        payload["approval_required"] = True
+    if policy.missing_scopes:
+        payload["missing_scopes"] = list(policy.missing_scopes)
+    return _json(payload)
+
+
+def _idempotency_identity(
+    tool: ToolDefinition,
+    context: ToolExecutionContext,
+) -> tuple[str, str, str] | None:
+    if context.idempotency_key is None:
+        return None
+    return (context.principal_id, tool.name, context.idempotency_key)
+
+
+def _argument_fingerprint(arguments: Mapping[str, object]) -> str:
+    return json.dumps(arguments, default=str, separators=(",", ":"), sort_keys=True)
+
+
+def _mark_replayed(output: str) -> str:
+    try:
+        decoded = json.loads(output)
+    except json.JSONDecodeError:
+        return output
+    if not isinstance(decoded, dict):
+        return output
+    decoded["replayed"] = True
+    return _json(decoded)
+
+
+def _tool_output_ok(output: str) -> bool | None:
+    try:
+        payload = json.loads(output)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    ok = payload.get("ok")
+    return ok if isinstance(ok, bool) else None
 
 
 def _json(payload: Mapping[str, object]) -> str:

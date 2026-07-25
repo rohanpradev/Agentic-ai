@@ -39,6 +39,15 @@ from agentic.agents import (
 from agentic.background import InMemoryBackgroundResponseStore
 from agentic.config import DEFAULT_OPENAI_MODEL, AgenticConfig
 from agentic.embeddings import EmbeddingClient, EmbeddingConfig
+from agentic.incident_workflow import (
+    ApprovalDecision,
+    IncidentAlreadyExistsError,
+    IncidentNotAwaitingApprovalError,
+    IncidentNotFoundError,
+    IncidentRunRequest,
+    IncidentRunSnapshot,
+    IncidentWorkflow,
+)
 from agentic.llm import BackgroundResponse, LLMClient, LLMConfig, hash_safety_identifier
 from agentic.pydantic_ai_agents import PydanticAIRunResult, run_pydantic_ai_agent
 from agentic.tools import ToolPayload, ToolRegistry, default_tool_registry
@@ -56,18 +65,20 @@ except ImportError as exc:  # pragma: no cover
 HostedToolName = Literal["web_search"]
 ModelWorkload = Literal["balanced", "complex", "low_latency", "agentic", "quality_first"]
 
-BACKEND_VERSION = "0.1.0"
+BACKEND_VERSION = "0.3.0"
 CURRENT_TRENDS = (
     "GPT-5.6 model-family routing across flagship, balanced, and high-volume workloads.",
     "Responses API-first flows with persisted reasoning and explicit prompt-cache controls.",
     "Stored background responses for long-running, resumable, and cancellable work.",
-    "Approval-gated tools with read-only, destructive, idempotent, and open-world metadata.",
+    "Host-enforced tool identity, scopes, approvals, idempotency, budgets, and audit records.",
     "Pydantic AI typed agents for dependency injection and validated structured outputs.",
     "Graph/state-machine workflows for plan, retrieval, generation, and evaluation stages.",
+    "LangGraph 1.2 durable checkpoints and interrupt/resume for long-running operator workflows.",
     "SSE/UI event streams so agent progress is observable in real time.",
     "RAG-style semantic memory over embeddings for context-aware responses.",
     "MCP 2025-11-25 tool schemas with explicit experimental task-support metadata.",
     "Runtime guardrails around user input and tool execution before side effects occur.",
+    "Outcome-first agent evals with deterministic trajectory, safety, and efficiency graders.",
     "Context engineering: stable instructions first, dynamic memory and user context last.",
 )
 SOURCE_URLS = (
@@ -76,11 +87,18 @@ SOURCE_URLS = (
     "https://developers.openai.com/api/docs/guides/conversation-state",
     "https://developers.openai.com/api/docs/guides/tools-connectors-mcp",
     "https://openai.github.io/openai-agents-python/human_in_the_loop/",
+    "https://openai.github.io/openai-agents-python/tracing/",
+    "https://docs.langchain.com/oss/python/langgraph/overview",
+    "https://docs.langchain.com/oss/python/langgraph/interrupts",
+    "https://docs.langchain.com/oss/python/langgraph/persistence",
     "https://ai.pydantic.dev/",
     "https://ai.pydantic.dev/graph/",
     "https://scalar.com/products/api-references/integrations/fastapi",
     "https://modelcontextprotocol.io/specification/2025-11-25/server/tools",
     "https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/tasks",
+    "https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization",
+    "https://opentelemetry.io/docs/specs/semconv/registry/attributes/gen-ai/",
+    "https://genai.owasp.org/resource/owasp-top-10-for-agentic-applications-for-2026/",
 )
 
 
@@ -326,12 +344,14 @@ def create_app(
     memory: InMemoryAgentMemory | None = None,
     tool_registry: ToolRegistry | None = None,
     background_store: InMemoryBackgroundResponseStore | None = None,
+    incident_workflow: IncidentWorkflow | None = None,
 ) -> FastAPI:
     """Create the FastAPI app."""
     runtime_config = config or AgenticConfig.from_env()
     app_memory = memory or InMemoryAgentMemory()
     registry = tool_registry or default_tool_registry()
     response_store = background_store or InMemoryBackgroundResponseStore()
+    incident_service = incident_workflow or IncidentWorkflow()
 
     app = FastAPI(
         title="Agentic AI Engineering API",
@@ -345,6 +365,10 @@ def create_app(
             {"name": "ai", "description": "Direct Responses and agent endpoints."},
             {"name": "background", "description": "Long-running response lifecycle."},
             {"name": "advanced", "description": "Graph workflows, memory, streams, and evals."},
+            {
+                "name": "incidents",
+                "description": "Durable incident triage, approval, and remediation handoffs.",
+            },
             {"name": "tools", "description": "Local function tools and MCP metadata."},
             {"name": "embeddings", "description": "Embedding generation."},
         ],
@@ -356,8 +380,12 @@ def create_app(
     def get_memory() -> InMemoryAgentMemory:
         return app_memory
 
+    def provide_incident_workflow() -> IncidentWorkflow:
+        return incident_service
+
     registry_dependency = Depends(get_registry)
     memory_dependency = Depends(get_memory)
+    incident_dependency = Depends(provide_incident_workflow)
 
     @app.get("/docs", include_in_schema=False)
     async def scalar_docs() -> object:
@@ -404,6 +432,9 @@ def create_app(
                 "POST /v1/pydantic-ai/runs",
                 "POST /v1/advanced/workflows",
                 "POST /v1/advanced/workflows/stream",
+                "POST /v1/incidents/runs",
+                "GET /v1/incidents/runs/{incident_id}",
+                "POST /v1/incidents/runs/{incident_id}/decision",
                 "POST /v1/memory",
                 "POST /v1/memory/search",
                 "POST /v1/evals/report",
@@ -649,6 +680,60 @@ def create_app(
             tool_registry=current_registry,
         )
         return StreamingResponse(_sse(events), media_type="text/event-stream")
+
+    @app.post(
+        "/v1/incidents/runs",
+        response_model=IncidentRunSnapshot,
+        tags=["incidents"],
+    )
+    async def start_incident_workflow(
+        payload: IncidentRunRequest,
+        workflow: IncidentWorkflow = incident_dependency,
+    ) -> IncidentRunSnapshot:
+        """Triage an incident and run until a verified plan or approval interrupt."""
+        try:
+            return workflow.start(payload)
+        except IncidentAlreadyExistsError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Incident already exists: {payload.incident_id}",
+            ) from exc
+
+    @app.get(
+        "/v1/incidents/runs/{incident_id}",
+        response_model=IncidentRunSnapshot,
+        tags=["incidents"],
+    )
+    async def get_incident_run(
+        incident_id: str,
+        workflow: IncidentWorkflow = incident_dependency,
+    ) -> IncidentRunSnapshot:
+        """Read the latest checkpoint and audit trail for an incident."""
+        try:
+            return workflow.get(incident_id)
+        except IncidentNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=f"Unknown incident: {incident_id}") from exc
+
+    @app.post(
+        "/v1/incidents/runs/{incident_id}/decision",
+        response_model=IncidentRunSnapshot,
+        tags=["incidents"],
+    )
+    async def decide_incident_workflow(
+        incident_id: str,
+        payload: ApprovalDecision,
+        workflow: IncidentWorkflow = incident_dependency,
+    ) -> IncidentRunSnapshot:
+        """Record an operator decision and resume the exact paused checkpoint."""
+        try:
+            return workflow.decide(incident_id, payload)
+        except IncidentNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=f"Unknown incident: {incident_id}") from exc
+        except IncidentNotAwaitingApprovalError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Incident is not awaiting approval: {incident_id}",
+            ) from exc
 
     @app.post("/v1/memory", response_model=MemoryWriteResponse, tags=["advanced"])
     async def write_memory(

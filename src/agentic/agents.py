@@ -9,9 +9,15 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from time import perf_counter
 from typing import Literal, Protocol
+from uuid import uuid4
 
 from agentic.llm import LLMClient
-from agentic.tools import ToolPayload, ToolRegistry, default_tool_registry
+from agentic.tools import (
+    ToolExecutionContext,
+    ToolPayload,
+    ToolRegistry,
+    default_tool_registry,
+)
 
 AgentEventKind = Literal[
     "run_started",
@@ -238,6 +244,13 @@ class AgentSpec:
     max_memory_items: int = 5
     use_tools: bool = True
     store_interactions: bool = True
+    tool_scopes: frozenset[str] = field(default_factory=frozenset)
+    max_tool_calls: int = 8
+
+    def __post_init__(self) -> None:
+        """Validate local run budgets before model execution."""
+        if self.max_tool_calls <= 0:
+            raise ValueError("max_tool_calls must be positive")
 
 
 class AgentRunner:
@@ -312,7 +325,17 @@ class AgentRunner:
 
         instructions = build_agent_instructions(self.spec, memory_context)
         should_use_tools = self.spec.use_tools if use_tools is None else use_tools
-        tracing_registry = TracingToolRegistry(self.tool_registry, emit)
+        tool_run_id = f"{thread_id or namespace}:{uuid4().hex}"
+        tracing_registry = TracingToolRegistry(
+            self.tool_registry,
+            emit,
+            execution_context=ToolExecutionContext(
+                run_id=tool_run_id,
+                principal_id=namespace,
+                scopes=self.spec.tool_scopes,
+                max_tool_calls=self.spec.max_tool_calls,
+            ),
+        )
 
         if should_use_tools:
             output = self.client.call_with_tools(
@@ -407,11 +430,14 @@ class TracingToolRegistry(ToolRegistry):
         self,
         wrapped: ToolRegistry,
         emit: Callable[[AgentEventKind, str, Mapping[str, object] | None], None],
+        *,
+        execution_context: ToolExecutionContext,
     ) -> None:
         """Wrap an existing registry without copying its tool definitions."""
         super().__init__()
         self._wrapped = wrapped
         self._emit = emit
+        self._execution_context = execution_context
         self.tool_call_count = 0
 
     def openai_tools(self) -> list[ToolPayload]:
@@ -428,17 +454,30 @@ class TracingToolRegistry(ToolRegistry):
         arguments: Mapping[str, object] | str | None,
         *,
         approved: bool = False,
+        execution_context: ToolExecutionContext | None = None,
     ) -> str:
         """Run a wrapped tool and emit structured trace metadata."""
         started = perf_counter()
-        output = self._wrapped.run(name, arguments, approved=approved)
+        context = execution_context or self._execution_context
+        output = self._wrapped.run(
+            name,
+            arguments,
+            approved=approved,
+            execution_context=context,
+        )
         self.tool_call_count += 1
+        records = self._wrapped.call_records(run_id=context.run_id)
+        policy_outcome = records[-1].policy.outcome if records else None
+        call_outcome = records[-1].outcome if records else None
+        has_approval = records[-1].approved if records else approved
         self._emit(
             "tool_call",
             name,
             {
                 "ok": _tool_output_ok(output),
-                "approved": approved,
+                "approved": has_approval,
+                "policy_outcome": policy_outcome,
+                "call_outcome": call_outcome,
                 "duration_seconds": perf_counter() - started,
             },
         )

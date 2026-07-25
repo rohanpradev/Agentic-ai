@@ -43,6 +43,8 @@ def test_backend_capabilities_include_ai_endpoints(monkeypatch: pytest.MonkeyPat
     assert "POST /v1/pydantic-ai/runs" in payload["endpoints"]
     assert "POST /v1/advanced/workflows" in payload["endpoints"]
     assert "POST /v1/advanced/workflows/stream" in payload["endpoints"]
+    assert "POST /v1/incidents/runs" in payload["endpoints"]
+    assert "POST /v1/incidents/runs/{incident_id}/decision" in payload["endpoints"]
     assert "POST /v1/background/responses" in payload["endpoints"]
     assert "POST /v1/memory/search" in payload["endpoints"]
     assert "web_search" in payload["hosted_tools"]
@@ -236,6 +238,68 @@ def test_backend_eval_report_scores_existing_output(monkeypatch: pytest.MonkeyPa
     assert payload["score"] > 0.8
     assert "grounded" in payload["labels"]
     assert "criteria-aware" in payload["labels"]
+
+
+def test_backend_incident_workflow_pauses_and_resumes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Incident endpoints expose checkpoint, approval, resume, and audit state."""
+    client = _client(monkeypatch)
+    incident_id = "inc-api-001"
+    incident_payload = {
+        "incident_id": incident_id,
+        "service": "orders-api",
+        "environment": "production",
+        "summary": "Orders started timing out after a production deployment.",
+        "symptoms": ["Gateway timeouts affect most order submissions."],
+        "signals": [
+            {
+                "name": "error_rate",
+                "value": 0.24,
+                "unit": "ratio",
+                "source": "metrics",
+            }
+        ],
+        "recent_changes": [
+            {
+                "change_id": "deploy-42",
+                "summary": "Released orders-api build 42.",
+                "minutes_ago": 12,
+            }
+        ],
+        "customer_impact": "Most users cannot place orders.",
+        "constraints": ["Do not mutate the orders database."],
+    }
+
+    started = client.post("/v1/incidents/runs", json=incident_payload)
+
+    assert started.status_code == 200
+    pending = started.json()
+    assert pending["status"] == "awaiting_approval"
+    assert pending["framework"] == "langgraph"
+    assert pending["next_nodes"] == ["approval"]
+
+    checkpoint = client.get(f"/v1/incidents/runs/{incident_id}")
+    duplicate = client.post("/v1/incidents/runs", json=incident_payload)
+    decided = client.post(
+        f"/v1/incidents/runs/{incident_id}/decision",
+        json={
+            "decision": "approve",
+            "reviewer": "incident-commander@example.com",
+            "comment": "Rollback owner is ready.",
+        },
+    )
+
+    assert checkpoint.status_code == 200
+    assert checkpoint.json()["audit"] == pending["audit"]
+    assert duplicate.status_code == 409
+    assert decided.status_code == 200
+    completed = decided.json()
+    assert completed["status"] == "completed"
+    assert completed["handoff"]["rollback_ready"] is True
+    assert completed["handoff"]["constraints"] == ["Do not mutate the orders database."]
+    assert completed["verification"]["score"] == 1.0
+    assert completed["next_nodes"] == []
 
 
 def test_backend_tools_can_run_safe_local_tool(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -12,13 +12,20 @@ from importlib import import_module
 from time import perf_counter
 from types import SimpleNamespace
 from typing import Any, Literal, cast, get_args, get_origin
+from uuid import uuid4
 
 from dotenv import load_dotenv
 from openai import OpenAI
 from pydantic import BaseModel
 
 from agentic.config import DEFAULT_OPENAI_MODEL, AgenticConfig
-from agentic.tools import ToolPayload, ToolRegistry, default_tool_registry
+from agentic.tools import (
+    ToolCaller,
+    ToolExecutionContext,
+    ToolPayload,
+    ToolRegistry,
+    default_tool_registry,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -279,6 +286,12 @@ class LLMClient:
     ) -> str:
         input_items: list[Any] = [{"role": "user", "content": prompt}]
         tools = [*registry.openai_tools(), *hosted_tools]
+        local_tool_budget = self.config.max_tool_calls or self.config.max_tool_rounds * 8
+        execution_context = ToolExecutionContext(
+            run_id=f"llm:{uuid4().hex}",
+            principal_id=self.config.safety_identifier or "llm-client",
+            max_tool_calls=local_tool_budget,
+        )
         response = self._create_response(
             input_items=input_items,
             instructions=instructions,
@@ -298,11 +311,20 @@ class LLMClient:
                 name = str(getattr(tool_call, "name", ""))
                 arguments = getattr(tool_call, "arguments", None)
                 call_id = str(getattr(tool_call, "call_id", ""))
+                caller = _tool_caller(getattr(tool_call, "caller", None))
                 input_items.append(
                     {
                         "type": "function_call_output",
                         "call_id": call_id,
-                        "output": registry.run(name, arguments),
+                        "output": registry.run(
+                            name,
+                            arguments,
+                            execution_context=replace(
+                                execution_context,
+                                caller=caller,
+                                call_id=call_id or None,
+                            ),
+                        ),
                     }
                 )
 
@@ -732,6 +754,13 @@ def _offline_dspy_content(
         sections.append("")
     sections.append("[[ ## completed ## ]]")
     return "\n".join(sections)
+
+
+def _tool_caller(value: object) -> ToolCaller:
+    """Map provider caller linkage to the strict local caller vocabulary."""
+    if value is None or value == "direct":
+        return "direct"
+    return "programmatic"
 
 
 def _dspy_output_fields(request_text: str) -> list[tuple[str, str]]:

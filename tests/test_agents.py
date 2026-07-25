@@ -91,7 +91,9 @@ def test_agent_traces_tool_calls() -> None:
 
     assert result.eval_snapshot.source == "openai-tools"
     assert result.eval_snapshot.tool_call_count == 1
-    assert any(event.kind == "tool_call" for event in result.events)
+    tool_event = next(event for event in result.events if event.kind == "tool_call")
+    assert tool_event.metadata["policy_outcome"] == "allow"
+    assert tool_event.metadata["call_outcome"] == "executed"
 
 
 def test_agent_can_disable_tools() -> None:
@@ -102,3 +104,9 @@ def test_agent_can_disable_tools() -> None:
 
     assert result.eval_snapshot.source == "openai"
     assert result.eval_snapshot.tool_call_count == 0
+
+
+def test_agent_spec_rejects_unbounded_tool_configuration() -> None:
+    """Every agent run keeps a positive host-side tool-call limit."""
+    with pytest.raises(ValueError, match="max_tool_calls"):
+        AgentSpec(max_tool_calls=0)
